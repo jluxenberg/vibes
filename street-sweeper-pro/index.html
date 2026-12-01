@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sweep Window: SF blocks about to be swept</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{--sign:#fff;--ink:#1b1f24;--muted:#5d6670;--red:#c8102e;--line:#d9dde1;--field:#f1f3f5;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--sign:#23272d;--ink:#f1f3f5;--muted:#a2abb5;--line:#3a4049;--field:#2f343b}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:500 16px/1.35 "Barlow Semi Condensed",system-ui,sans-serif;color:var(--ink);background:var(--field)}
+#map{position:absolute;inset:0}
+.panel{position:absolute;z-index:1000;left:12px;top:12px;width:min(340px,calc(100% - 24px));background:var(--sign);color:var(--ink);border:3px solid var(--red);border-radius:10px;padding:12px 14px 10px;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+h1{margin:0 0 2px;font-size:24px;line-height:1.05;font-weight:700;color:var(--red)}
+.sub{margin:0 0 10px;color:var(--muted);font-size:14px}
+.row{display:flex;gap:8px}
+label{flex:1;display:block;font-size:13px;color:var(--muted)}
+select,button,input{width:100%;margin-top:3px;font:inherit;font-weight:700;color:var(--ink);background:var(--field);border:1px solid var(--line);border-radius:6px;padding:7px 8px}
+button{cursor:pointer;margin-top:8px}
+button:hover{border-color:var(--red)}
+:focus-visible{outline:3px solid #1a73e8;outline-offset:1px}
+.status{margin:10px 0 6px;font-size:15px}
+.bar{height:8px;border-radius:4px;background:linear-gradient(90deg,hsl(8 80% 42%),hsl(70 80% 42%),hsl(130 80% 42%))}
+.scale{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:2px}
+.dbg{margin-top:8px;font-size:12px;color:var(--muted)}.dbg pre{white-space:pre-wrap;word-break:break-all;max-height:150px;overflow:auto;margin:4px 0 0}
+.fine{margin:8px 0 0;font-size:12px;color:var(--muted)}
+.leaflet-popup-content{font:500 15px/1.35 "Barlow Semi Condensed",system-ui,sans-serif;margin:10px 12px}
+.leaflet-popup-content b{font-size:17px}
+@media (max-width:600px){.panel{top:auto;bottom:0;left:0;width:100%;border-radius:12px 12px 0 0;border-width:3px 0 0;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+.fine{display:none}}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<section class="panel" aria-label="Filters">
+  <h1>Sweep Window</h1>
+  <p class="sub">Blocks that get swept soon often have a free spot until then.</p>
+  <div class="row">
+    <label>I need to park for
+      <select id="need">
+        <option value="10">10 min</option>
+        <option value="15" selected>15 min</option>
+        <option value="30">30 min</option>
+        <option value="45">45 min</option>
+        <option value="60">1 hour</option>
+      </select>
+    </label>
+    <label>Sweeping starts within
+      <select id="within">
+        <option value="30">30 min</option>
+        <option value="60">1 hour</option>
+        <option value="120" selected>2 hours</option>
+        <option value="180">3 hours</option>
+      </select>
+    </label>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label>Test time (SF), blank = live
+      <input id="when" type="datetime-local">
+    </label>
+    <button id="nowbtn" type="button" style="width:auto;margin-top:0;align-self:flex-end">Use now</button>
+  </div>
+  <button id="locate" type="button">Find me</button>
+  <p class="status" id="status" role="status">Loading sweeping schedule…</p>
+  <div class="bar"></div>
+  <div class="scale"><span>sweeping soon</span><span>more time</span></div>
+  <details class="dbg"><summary>Diagnostics</summary><pre id="dbgout"></pre></details>
+  <p class="fine">Always read the posted sign. This ignores holidays and bike-lane sweeping. Data: SF Public Works via DataSF.</p>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// Plain .json is the SODA format with reliable CORS headers; the city portal now lives on
+// data.sf.gov, and a redirect from the old host can drop those headers, so try both hosts.
+const HOSTS = ['https://data.sf.gov', 'https://data.sfgov.org'];
+async function load(){
+  let err;
+  for (const h of HOSTS){
+    try {
+      const r = await fetch(h + '/resource/yhqp-riqs.json?$limit=50000');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } catch (e) { err = e; }
+  }
+  throw err;
+}
+const TZ = 'America/Los_Angeles';
+const DAYS = {sun:0,mon:1,tue:2,wed:3,thu:4,fri:5,sat:6};
+const $ = id => document.getElementById(id);
+
+const map = L.map('map', {preferCanvas:true, zoomControl:false}).setView([37.7599,-122.4148], 14);
+L.control.zoom({position:'topright'}).addTo(map);
+const CARTO_KEY = 'cb1_5jgb_1_c450f5dfa604c398fb2175de';
+L.tileLayer('https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}{r}.png?key=' + CARTO_KEY, {
+  maxZoom:19,
+  attribution:'&copy; OpenStreetMap contributors &copy; CARTO'
+}).addTo(map);
+
+let rows = [], geo = null, me = null;
+
+const truthy = v => ['y','yes','1','true'].includes(String(v).toLowerCase());
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function hr(v){ const n = Number(v); if (v === '' || v == null || !isFinite(n)) return null; return n > 24 ? Math.floor(n/100) + (n%100)/60 : n; }
+
+// "SF wall clock" as a UTC-style timestamp, so all date math ignores DST edge cases.
+function sfNow(){
+  const m = ($('when').value || '').match(/^(\d+)-(\d+)-(\d+)T(\d+):(\d+)/);
+  if (m) return {y:+m[1], m:+m[2]-1, d:+m[3], ms:Date.UTC(+m[1], +m[2]-1, +m[3], +m[4], +m[5]), test:true};
+  return liveNow();
+}
+function liveNow(){
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {timeZone:TZ, hourCycle:'h23',
+    year:'numeric', month:'numeric', day:'numeric', hour:'numeric', minute:'numeric'})
+    .formatToParts(new Date()).map(x => [x.type, x.value]));
+  return {y:+p.year, m:+p.month-1, d:+p.day, ms:Date.UTC(+p.year, +p.month-1, +p.day, +p.hour, +p.minute)};
+}
+function fmt(ms){
+  const d = new Date(ms); let h = d.getUTCHours(); const m = d.getUTCMinutes();
+  const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12;
+  return h + ':' + String(m).padStart(2,'0') + ' ' + ap;
+}
+
+function parse(data){
+  rows = [];
+  const list = Array.isArray(data)
+    ? data.map(p => ({type:'Feature', properties:p, geometry:p.line}))
+    : data.features;
+  for (const f of list){
+    const p = f.properties || {};
+    const wd = DAYS[String(p.weekday || '').slice(0,3).toLowerCase()];
+    const from = hr(p.fromhour), to = hr(p.tohour);
+    if (wd === undefined || from === null || to === null || !f.geometry) continue;
+    const wk = [1,2,3,4,5].map(i => p['week' + i + 'ofmonth']);
+    const weeks = wk.every(v => v === undefined) ? null : wk.map(truthy);
+    rows.push({f, wd, from, to, weeks});
+  }
+}
+
+// Blocks whose next sweep starts between `need` and `within` minutes from now,
+// and that are not being swept right now.
+function evaluate(now, need, within, st){
+  const out = [];
+  for (const r of rows){
+    let next = null, active = false, dayHit = false, weekHit = false;
+    for (let off = -1; off <= 1; off++){
+      const base = Date.UTC(now.y, now.m, now.d + off), dt = new Date(base);
+      if (dt.getUTCDay() !== r.wd) continue;
+      dayHit = true;
+      if (r.weeks && !r.weeks[Math.ceil(dt.getUTCDate()/7) - 1]) continue;
+      weekHit = true;
+      const s = base + r.from*36e5;
+      let e = base + r.to*36e5; if (r.to <= r.from) e += 864e5;
+      if (now.ms >= s && now.ms < e) active = true;
+      else if (s > now.ms && (next === null || s < next)) next = s;
+    }
+    if (st){ st.day += dayHit; st.week += weekHit; st.active += active; }
+    if (active || next === null) continue;
+    const mins = (next - now.ms) / 6e4;
+    if (st && mins <= 180) st.next3h++;
+    if (mins >= need && mins <= within) out.push({r, mins, next});
+  }
+  return out;
+}
+
+function colorFor(mins, need, within){
+  const t = Math.max(0, Math.min(1, (mins - need) / Math.max(1, within - need)));
+  return 'hsl(' + Math.round(8 + t*122) + ' 80% 42%)';
+}
+function popup(h){
+  const p = h.r.f.properties, end = h.next + ((h.r.to <= h.r.from ? h.r.to + 24 : h.r.to) - h.r.from) * 36e5;
+  const mins = Math.round(h.mins);
+  return '<b>' + esc(p.corridor || p.fullname || 'Street') + '</b><br>' +
+    esc(p.limits || '') + (p.blockside ? ' (' + esc(p.blockside) + ' side)' : '') + '<br>' +
+    'Sweeping ' + fmt(h.next) + ' to ' + fmt(end) + '<br><b>' + mins + ' min</b> until sweeping starts';
+}
+
+function render(){
+  if (!rows.length) return;
+  const now = sfNow();
+  const need = +$('need').value;
+  const within = Math.max(+$('within').value, need + 15);
+  const st = {day:0, week:0, active:0, next3h:0};
+  const hits = evaluate(now, need, within, st);
+  const s0 = rows[0], sample = Object.assign({}, s0.f.properties); delete sample.line;
+  $('dbgout').textContent =
+    'SF time: ' + new Date(now.ms).toUTCString().replace(' GMT','').replace(/:\d\d$/,'') + '\n' +
+    'rows: ' + rows.length + '\nweekday matches (today/tomorrow/yesterday): ' + st.day +
+    '\n...and week-of-month matches: ' + st.week + '\nbeing swept now: ' + st.active +
+    '\nstart within 3h: ' + st.next3h + '\nshown: ' + hits.length +
+    '\nparsed row 0: wd=' + s0.wd + ' from=' + s0.from + ' to=' + s0.to + ' weeks=' + JSON.stringify(s0.weeks) +
+    '\nraw row 0: ' + JSON.stringify(sample);
+  if (geo) geo.remove();
+  geo = L.geoJSON(hits.map(h => Object.assign({}, h.r.f, {_h:h})), {
+    style: ft => ({color:colorFor(ft._h.mins, need, within), weight:6, opacity:.9, lineCap:'round'}),
+    onEachFeature: (ft, l) => l.bindPopup(popup(ft._h))
+  }).addTo(map);
+  $('status').textContent = hits.length
+    ? hits.length + ' block sides · ' + (now.test ? 'test time ' + new Date(now.ms).toUTCString().slice(0,11) + ' ' : 'updated ') + fmt(now.ms)
+    : 'No blocks match right now. Try a longer window or a shorter stay.';
+}
+
+$('need').onchange = $('within').onchange = $('when').onchange = render;
+$('nowbtn').onclick = () => {
+  const t = new Date(liveNow().ms).toISOString().slice(0, 16);  // YYYY-MM-DDTHH:MM
+  $('when').value = t;
+  render();
+};
+$('locate').onclick = () => {
+  if (!navigator.geolocation){ $('status').textContent = 'Location is not available in this browser.'; return; }
+  navigator.geolocation.getCurrentPosition(pos => {
+    const ll = [pos.coords.latitude, pos.coords.longitude];
+    if (me) me.remove();
+    me = L.circleMarker(ll, {radius:8, color:'#fff', weight:3, fillColor:'#1a73e8', fillOpacity:1}).addTo(map);
+    map.setView(ll, 16);
+  }, () => { $('status').textContent = 'Could not get your location. Check browser permissions.'; });
+};
+
+load()
+  .then(data => {
+    parse(data);
+    if (!rows.length) throw new Error('no usable rows; check field names in the API response');
+    render();
+    setInterval(render, 60000);
+  })
+  .catch(e => { $('status').textContent = 'Could not load schedule data (' + e.message + '). Reload to retry.'; console.error(e); });
+</script>
+</body>
+</html>
